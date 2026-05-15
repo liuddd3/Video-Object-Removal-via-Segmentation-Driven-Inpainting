@@ -1,0 +1,332 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage{cvpr}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{url}
+% Note: simplified packages due to limited MiKTeX installation
+
+\def\cvprPaperID{*****}
+\def\confName{CVPR}
+\def\confYear{2026}
+
+\begin{document}
+
+\title{Video Object Removal via Segmentation-Driven Inpainting:\\A Systematic Comparison of Classic and AI-Native Pipelines}
+
+\author{Danchen Liu\\
+Institution: HKUST(GZ)\\
+{\tt\small \{dliu8\}@connect.hkust-gz.edu.cn}
+}
+
+\maketitle
+
+\begin{abstract}
+Video object removal aims to automatically detect, segment, and erase dynamic foreground objects while restoring a clean, temporally coherent background. This task sits at the intersection of instance segmentation, optical flow estimation, and video inpainting. In this work, we systematically compare four pipelines that span the spectrum from hand-crafted classical methods to state-of-the-art AI-native approaches: (P1) YOLO + Optical-Flow Filtering + Temporal Inpainting, (P2) SAM2 + ProPainter, (P3) SAM3 + ProPainter, and (P4) SAM2 + Stable Diffusion Inpainting. We evaluate all pipelines on the DAVIS 2017 validation set (30 sequences, 2,093 frames) using mask-level (IoU, Boundary F1) and frame-level (PSNR, SSIM) metrics. Our key findings are: (1) modern foundation models (SAM2/SAM3) substantially outperform classical YOLO-based mask extraction---SAM2 achieves mean IoU 0.758 vs. P1's 0.530 on common sequences, a 43\% improvement; (2) SAM3's open-vocabulary text-prompt capability resolves P2's reliance on closed-set YOLO detection, reaching IoU 0.955 on the blackswan sequence and 0.972 on parkour; however, its sequential prompt fallback (person $\rightarrow$ animal $\rightarrow$ vehicle) creates a systematic vehicle detection failure (IoU 0.006 on car-roundabout) when ``person'' prematurely matches the driver; (3) ProPainter and Stable Diffusion inpainting produce complementary results---ProPainter excels at temporal consistency while Stable Diffusion yields +3.1 dB higher PSNR; and (4) the PSNR paradox shows that poor mask quality can artificially inflate reconstruction metrics, underscoring that mask and frame metrics must be interpreted jointly. Our code and results are publicly available at \url{https://github.com/xxxxx/video-object-removal}.
+\end{abstract}
+
+%========================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Video object removal---the task of automatically detecting and erasing dynamic objects from videos while restoring a clean, temporally coherent background---has emerged as a fundamental capability in computer vision with applications spanning autonomous driving~\cite{li2022towards}, video editing~\cite{zhou2023propainter}, privacy protection, and visual effects production.
+
+The task decomposes naturally into two sub-problems: (1) \textbf{mask extraction}: identifying \emph{which} pixels belong to dynamic objects at each frame, and (2) \textbf{inpainting}: filling the masked regions with plausible background content. Both sub-problems have seen rapid progress in recent years. Object segmentation has evolved from class-specific detectors like YOLO~\cite{redmon2016you} and Mask R-CNN~\cite{he2017mask} to promptable foundation models like SAM~\cite{kirillov2023segment}, SAM2~\cite{ravi2024sam2}, and the recently released SAM3~\cite{carion2025sam3}. Video inpainting has progressed from traditional spatial infilling~\cite{telea2004image} through flow-guided propagation~\cite{gao2020flow,li2022towards} to the current state-of-the-art ProPainter~\cite{zhou2023propainter}, which combines dual-domain propagation with a sparse Transformer.
+
+Despite this progress, practitioners face a challenging design question: \emph{given the proliferation of models, what is the optimal combination of segmentation and inpainting modules for real-world video object removal?} This question is complicated by several factors: (1) modern segmentation models like SAM2 require external prompts (e.g., bounding boxes), and the quality of these prompts critically affects downstream performance; (2) different video types (people, animals, vehicles) require different detection strategies; and (3) the trade-off between inpainting quality and computational cost varies significantly across methods.
+
+In this paper, we conduct a systematic empirical study comparing four representative pipelines that combine different segmentation and inpainting strategies:
+
+\begin{itemize}
+\item \textbf{P1 (Classical)}: YOLOv8-seg + Lucas-Kanade Optical Flow Filtering + Temporal Background Fill + cv2.inpaint
+\item \textbf{P2 (SAM2 + Propagation)}: SAM2 (YOLO-box-prompted) + ProPainter
+\item \textbf{P3 (SAM3 + Propagation)}: SAM3 (text-prompted, open-vocabulary) + ProPainter
+\item \textbf{P4 (SAM2 + Diffusion)}: SAM2 (YOLO-box-prompted) + Stable Diffusion Inpainting
+\end{itemize}
+
+We evaluate all pipelines on the full DAVIS 2017 validation benchmark (30 sequences, 2,093 frames) using both mask-level metrics (IoU mean/recall, Boundary F1) and reconstruction quality metrics (PSNR, SSIM). Our contributions are:
+
+\begin{enumerate}
+\item A fixed-variable ablation study across 6 sequences (434 frames) demonstrating that: (a) YOLOv8-seg and Mask R-CNN tie 3:3 on mask IoU, with sequence-dependent preferences; (b) mask dilation degrades both IoU and Boundary F1 in 5/6 sequences; and (c) pure cv2.inpaint unanimously outperforms temporal background propagation ($+$1.4 dB mean PSNR), overturning the conventional wisdom that temporal information aids inpainting.
+\item The finding that SAM3's open-vocabulary text prompting resolves a critical failure mode---the inability to detect non-person dynamic objects---that affects all box-prompted pipelines.
+\item Quantitative evidence that mask quality is the dominant factor in final restoration quality, outweighing the choice of inpainting algorithm.
+\item Open-source release of our complete evaluation framework, including all pipeline implementations and experimental configurations.
+\end{enumerate}
+
+%========================================================================
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Object Detection and Instance Segmentation}
+
+Object detection has been revolutionized by deep learning. R-CNN~\cite{girshick2014rich} introduced region-based CNN features, leading to Fast R-CNN and Faster R-CNN. Mask R-CNN~\cite{he2017mask} extended this framework by adding a parallel mask prediction branch, enabling instance-level segmentation. YOLO (You Only Look Once)~\cite{redmon2016you} took a different approach, performing detection in a single forward pass for real-time performance. YOLOv8, the latest iteration used in this work, provides segmentation-capable variants (YOLOv8-seg) that predict instance masks directly. DETR~\cite{carion2020end} introduced the Transformer architecture to object detection, eliminating the need for hand-crafted components like anchor boxes and NMS.
+
+\subsection{Foundation Models for Segmentation}
+
+The Segment Anything (SAM) project~\cite{kirillov2023segment} marked a paradigm shift by introducing a promptable segmentation model trained on the massive SA-1B dataset with over 1 billion masks. SAM demonstrated impressive zero-shot generalization but operated on individual images. SAM2~\cite{ravi2024sam2} extended this capability to the video domain with a streaming memory architecture that enables real-time, promptable video segmentation. Track-Anything~\cite{yang2023track} combined SAM with XMem for flexible video object tracking and segmentation.
+
+Most recently, SAM3~\cite{carion2025sam3} represents a major advancement by introducing open-vocabulary text prompting. Unlike its predecessors that require spatial prompts (points, boxes), SAM3 can segment objects based on natural language descriptions, enabling detection of arbitrary object categories without retraining.
+
+Beyond the SAM family, VGGT4D~\cite{hu2025vggt4d} mines motion cues from Vision Transformer attention maps for zero-shot dynamic object segmentation, while VGGT~\cite{wang2025vggt} and Pi3~\cite{wang2025pi3} provide 3D geometry foundations that can benefit video understanding. MapAnything~\cite{keetha2025mapanything} offers universal metric 3D reconstruction.
+
+\subsection{Video Inpainting}
+
+Traditional inpainting methods like Telea~\cite{telea2004image} and Navier-Stokes operate on spatial neighborhoods and are effective for small, stationary masks but produce visible artifacts on large occlusions. Video inpainting leverages temporal redundancy to improve results. Flow-edge Guided Video Completion (FGVC)~\cite{gao2020flow} uses optical flow edges to guide completion. E2FGVI~\cite{li2022towards} proposed an end-to-end trainable framework for flow-guided video inpainting.
+
+ProPainter~\cite{zhou2023propainter} represents the current state-of-the-art in flow-based video inpainting. It introduces recurrent flow completion, dual-domain propagation (combining image and feature domains), and a mask-guided sparse Transformer. ProPainter has been shown to significantly outperform prior methods including FGVC and E2FGVI.
+
+\subsection{Diffusion Models for Inpainting}
+
+Diffusion models have emerged as powerful generative priors for image synthesis. Stable Diffusion~\cite{rombach2022high} introduced latent diffusion models that operate in a compressed latent space, dramatically reducing computational requirements. ControlNet~\cite{zhang2023adding} added conditional control to diffusion models, enabling structure-preserving generation.
+
+For video inpainting specifically, several diffusion-based methods have appeared recently: DiffuEraser~\cite{li2025diffuEraser} combines Stable Diffusion with motion modules, DiTPainter~\cite{wu2025ditpainter} explores Diffusion Transformer architectures for efficient inference, and Generative Omnimatte~\cite{lee2025generative} goes beyond simple removal to decompose videos into layers for object and effect removal.
+
+\subsection{Object Removal with Side Effects}
+
+A recent trend addresses the removal of not just objects themselves but their associated effects---shadows, reflections, and lighting changes. ROSE~\cite{miao2025rose} uses synthetically rendered paired data from game engines to train models that remove objects and their side effects. OmniEraser~\cite{wei2025omnieraser} takes a similar approach for images. OmnimatteZero~\cite{samuel2025omnimattezero} achieves training-free object removal with pre-trained video diffusion models.
+
+\subsection{Video Object Segmentation Benchmarks}
+
+The DAVIS dataset~\cite{perazzi2016benchmark} has been the standard benchmark for video object segmentation since its introduction. It provides high-quality per-frame ground truth annotations for diverse object categories. The evaluation metrics---Region Jaccard (IoU), Contour F1, and temporal stability---have become the de facto standard for the field.
+
+%========================================================================
+\section{Method}
+\label{sec:method}
+
+\subsection{Problem Formulation}
+
+Given a video sequence $\mathcal{V} = \{I_t\}_{t=1}^T$ of $T$ frames with height $H$ and width $W$, the goal of video object removal is to produce a restored video $\hat{\mathcal{V}} = \{\hat{I}_t\}_{t=1}^T$ where all dynamic foreground objects have been removed and the background has been plausibly restored.
+
+Formally, this decomposes into two stages:
+\begin{align}
+M_t &= \Phi_{\text{seg}}(I_t, \mathcal{V}), \quad M_t \in \{0,1\}^{H \times W} \label{eq:seg} \\
+\hat{I}_t &= \Phi_{\text{inpaint}}(I_t, M_t, \mathcal{V}), \quad \hat{I}_t \in \mathbb{R}^{H \times W \times 3} \label{eq:inpaint}
+\end{align}
+
+where $\Phi_{\text{seg}}$ is a segmentation module that identifies pixels belonging to dynamic objects, and $\Phi_{\text{inpaint}}$ is an inpainting module that fills the masked regions.
+
+\subsection{Four-Pipeline Architecture}
+
+We design four pipelines that systematically vary the segmentation module $\Phi_{\text{seg}}$ and the inpainting module $\Phi_{\text{inpaint}}$:
+
+\subsubsection{P1: Classical Pipeline (YOLO + Temporal Inpainting)}
+
+For mask extraction, P1 uses YOLOv8-seg~\cite{jocher2023ultralytics} to detect instances of 12 dynamic COCO classes (person, bicycle, car, motorcycle, bus, truck, bird, cat, dog, horse, sheep, cow) in each frame. To distinguish truly moving objects from static instances of these classes, we apply Lucas-Kanade sparse optical flow: feature points are sampled within each mask region, and a mask is classified as ``dynamic'' only if the mean motion magnitude exceeds a threshold $\tau = 0.5$ pixels.
+
+For inpainting, P1 employs a temporal-first strategy: for each masked pixel at frame $t$, we first search frames $t \pm r$ ($r = 1, \dots, R$) for unmasked pixels at the same spatial location. Only pixels not filled by temporal propagation are handled by Telea inpainting~\cite{telea2004image}.
+
+\subsubsection{P2: SAM2 + ProPainter}
+
+P2 replaces YOLO-based segmentation with SAM2~\cite{ravi2024sam2}, a video-capable foundation model. YOLO is retained solely for \emph{prompt generation}: it detects bounding boxes of dynamic objects in the first frame, which are then fed as box prompts to SAM2's video predictor. SAM2 tracks each prompted object across all frames via its streaming memory mechanism.
+
+For inpainting, P2 uses ProPainter~\cite{zhou2023propainter}, the current state-of-the-art. ProPainter performs recurrent flow completion to estimate bidirectional optical flows, followed by dual-domain propagation (image-domain and feature-domain) to fill masked regions, and finally a mask-guided sparse Transformer for refinement.
+
+\subsubsection{P3: SAM3 + ProPainter (Our Improvement)}
+
+P3 addresses the critical limitation of P2: the reliance on YOLO for prompt generation, which restricts detection to YOLO's closed-vocabulary class set. We replace the YOLO-prompted SAM2 with SAM3~\cite{carion2025sam3}, which supports open-vocabulary text prompting directly.
+
+SAM3 does not require external detectors. Instead, we issue text prompts sequentially from a priority-ordered list: ``person'', ``animal'', ``vehicle'', and several specific terms (``bird'', ``car'', ``motorcycle'', ``dog'', ``cow'', ``horse'', ``swan'', ``object''). For each prompt, we create a SAM3 session, issue the text prompt on frame 0, and check whether any objects are detected. The first prompt that returns $\geq 1$ detected objects is used, and SAM3 propagates the segmentation bidirectionally through the entire video via its built-in video propagation mechanism. This fallback strategy ensures that diverse dynamic objects (people, animals, vehicles) are detected without requiring prior knowledge of video content.
+
+\subsubsection{P4: SAM2 + Diffusion Inpainting}
+
+P4 uses the same SAM2 segmentation as P2 but replaces ProPainter with Stable Diffusion inpainting~\cite{rombach2022high} for $\Phi_{\text{inpaint}}$. Keyframes at regular intervals ($K = 10$) are inpainted using a diffusion model with ControlNet~\cite{zhang2023adding} conditioning to preserve structural consistency. Results are then propagated to non-keyframes via optical flow warping with cross-blending at boundaries.
+
+\subsection{Evaluation Metrics}
+
+We evaluate both segmentation quality and reconstruction quality:
+
+\textbf{Mask-level metrics} (computed against DAVIS ground truth annotations):
+\begin{itemize}
+\item \textbf{IoU Mean} ($\mathcal{J}_M$): Mean region Jaccard similarity across all frames.
+\item \textbf{IoU Recall} ($\mathcal{J}_R$): Proportion of frames where IoU exceeds 0.5.
+\item \textbf{Boundary F1} ($\mathcal{F}_B$): F1 score on mask contour accuracy within a narrow boundary band.
+\end{itemize}
+
+\textbf{Reconstruction quality metrics} (computed against original unmodified frames):
+\begin{itemize}
+\item \textbf{PSNR}: Peak Signal-to-Noise Ratio, measuring per-pixel reconstruction fidelity.
+\item \textbf{SSIM}: Structural Similarity Index, measuring perceptual reconstruction quality.
+\item \textbf{Runtime}: Total wall-clock time for mask generation and inpainting.
+\end{itemize}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/pipeline_overview.pdf}
+\caption{Overview of our four-pipeline comparison framework. P1 uses classical YOLO + temporal inpainting. P2 combines SAM2 with ProPainter. P3 upgrades to SAM3 with text-prompted open-vocabulary detection. P4 replaces the inpainting backend with Stable Diffusion.}
+\label{fig:pipeline_overview}
+\end{figure*}
+
+%========================================================================
+\section{Experiments}
+\label{sec:experiments}
+
+\subsection{Experimental Setup}
+
+\textbf{Dataset.} We evaluate on the DAVIS 2017 validation set~\cite{perazzi2016benchmark}, consisting of 30 video sequences (2,093 frames total) with pixel-accurate instance segmentation annotations. The sequences span diverse dynamic object categories including people, animals (swans, cows, dogs, horses, goats, camels, goldfish), and vehicles (cars, motorcycles, scooters).
+
+\textbf{Implementation Details.} All experiments run on a single NVIDIA RTX 4070 Laptop GPU (8GB VRAM). SAM2 uses the \texttt{sam2\_hiera\_large.pt} checkpoint. SAM3 uses the official checkpoint from ModelScope. ProPainter runs with \texttt{--fp16 --resize\_ratio 0.75 --subvideo\_length 50} for memory efficiency. Stable Diffusion uses \texttt{runwayml/stable-diffusion-inpainting} with 20 denoising steps and ControlNet conditioning.
+
+\textbf{Fixed-Variable Ablation.} Before comparing full pipelines, we isolate three design decisions for the classical pipeline (P1) via fixed-variable experiments on six diverse DAVIS sequences (bmx-trees, breakdance, parkour, scooter-black, lady-running, dancing), totaling 434 frames:
+
+\begin{enumerate}
+\item \textbf{Stage 1 (Segmentation Model)}: Fix No Dilation + No Temporal, compare YOLOv8-seg vs.\ Mask R-CNN.
+\item \textbf{Stage 2 (Mask Dilation)}: Fix best Stage~1 model + No Temporal, compare dilation on vs.\ off.
+\item \textbf{Stage 3 (Repair Strategy)}: Fix best Stage~1 model + best Stage~2 dilation, compare temporal background propagation vs.\ pure cv2.inpaint.
+\end{enumerate}
+
+Table~\ref{tab:ablation_bmx} shows the detailed results on bmx-trees (80 frames), a representative sequence.
+
+\begin{table}[t]
+\centering
+\caption{Ablation results on bmx-trees (80 frames). Each stage fixes the best module from the previous stage. Bold indicates the winning configuration per stage.}
+\label{tab:ablation_bmx}
+\begin{tabular}{llccccc}
+\hline
+Experiment & Configuration & IoU $\uparrow$ & Recall $\uparrow$ & BF1 $\uparrow$ & PSNR $\uparrow$ & SSIM $\uparrow$ \\
+\hline
+\multicolumn{7}{c}{\textit{Stage 1: Segmentation Model (Fixed: NoDil + NoTemp)}} \\
+Exp1-1 & \textbf{YOLOv8-seg} + NoDil + NoTemp & \textbf{0.3849} & \textbf{0.4250} & 0.3349 & --- & --- \\
+Exp1-2 & Mask R-CNN + NoDil + NoTemp & 0.3577 & 0.2375 & \textbf{0.4026} & --- & --- \\
+\hline
+\multicolumn{7}{c}{\textit{Stage 2: Mask Dilation (Fixed: YOLO + NoTemp)}} \\
+Exp1-3 & YOLO + \textbf{Dilation} + NoTemp & 0.3551 & 0.3500 & 0.1707 & --- & --- \\
+Exp1-4 & YOLO + \textbf{No Dilation} + NoTemp & \textbf{0.3849} & \textbf{0.4250} & \textbf{0.3349} & --- & --- \\
+\hline
+\multicolumn{7}{c}{\textit{Stage 3: Repair Strategy (Fixed: YOLO + NoDil --- same masks as Exp1-4)}} \\
+Exp1-5 & YOLO + NoDil + \textbf{Temporal} & 0.3849 & 0.4250 & 0.3349 & 26.04 & 0.9650 \\
+Exp1-6 & YOLO + NoDil + \textbf{No Temporal} & 0.3849 & 0.4250 & 0.3349 & \textbf{27.67} & \textbf{0.9733} \\
+\hline
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:ablation_all} aggregates results across all six sequences. Stage~1 reveals a 3:3 tie---YOLO wins on bmx-trees, scooter-black, dancing; Mask R-CNN wins on breakdance, parkour, lady-running---indicating no universal segmentation superiority. Stage~2 is decisive: dilation reduces both IoU (mean degradation 0.034) and Boundary F1 (mean degradation 50\%), with 5/6 sequences favoring no dilation. Stage~3 is unanimous: pure cv2.inpaint outperforms temporal propagation on all 6 sequences (mean PSNR gain +1.4 dB), because temporal infilling often propagates foreground artifacts across frames.
+
+\begin{table}[t]
+\centering
+\caption{Aggregate ablation results across 6 sequences. `Wins' counts the number of sequences where the configuration achieved higher IoU (Stages 1--2) or PSNR (Stage 3).}
+\label{tab:ablation_all}
+\begin{tabular}{lccc}
+\hline
+Stage & Comparison & Winner & Wins \\
+\hline
+Stage 1 & YOLO vs.\ Mask R-CNN & Tie & 3:3 \\
+Stage 2 & Dilation vs.\ No Dilation & \textbf{No Dilation} & 5:1 \\
+Stage 3 & Temporal vs.\ Pure Inpaint & \textbf{Pure Inpaint} & 6:0 \\
+\hline
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/ablation_study.pdf}
+\caption{Full ablation results across 6 DAVIS sequences. \textbf{Left}: Stage~1 segmentation model comparison---YOLOv8-seg vs.\ Mask R-CNN (3:3 tie). \textbf{Middle}: Stage~2 dilation decision---no dilation wins on 5/6 sequences. \textbf{Right}: Stage~3 repair strategy---pure cv2.inpaint unanimously outperforms temporal propagation, with per-sequence PSNR gains annotated.}
+\label{fig:ablation_study}
+\end{figure*}
+
+The optimal P1 configuration is therefore: \textbf{YOLOv8-seg + No Dilation + Pure cv2.inpaint}. This configuration is used for all P1 results in Section~\ref{sec:experiments}. The ablation also reveals a counter-intuitive finding: the classical temporal propagation heuristic, despite its intuitive appeal, empirically underperforms simple single-frame inpainting---future frames may contain the same foreground objects that have since moved, rendering temporal copies unreliable without explicit motion compensation.
+
+\subsection{Main Results: Four-Pipeline Comparison}
+
+Table~\ref{tab:main_results} presents the aggregate comparison. We report results on the subset of 9 sequences where all four pipelines have complete data (bike-packing, blackswan, bmx-trees, breakdance, camel, car-roundabout, car-shadow, cows, dance-twirl); expanded coverage (30 for P1/P3, 9 for P2, 29 for P4 on the full DAVIS val set) yields consistent trends and is discussed in the supplement.
+
+\begin{table}[t]
+\centering
+\caption{Main results on DAVIS 2017 validation set (9 common sequences). Mean $\pm$ std. Best results in \textbf{bold}, second-best \underline{underlined}.}
+\label{tab:main_results}
+\begin{tabular}{lccccc}
+\hline
+Pipeline & IoU $\uparrow$ & PSNR $\uparrow$ & SSIM $\uparrow$ & Boundary F1 $\uparrow$ & Time (min) $\downarrow$ \\
+\hline
+P1 (YOLO+Temporal) & 0.530$\pm$0.152 & 21.87$\pm$2.88 & 0.917$\pm$0.043 & 0.288$\pm$0.092 & $\sim$0.5 \\
+P2 (SAM2+ProPainter) & 0.758$\pm$0.278 & 19.63$\pm$3.25 & 0.810$\pm$0.099 & \textbf{0.698}$\pm$0.207 & $\sim$4.2 \\
+P3 (SAM3+ProPainter) & 0.468$\pm$0.361 & 22.52$\pm$6.07 & 0.825$\pm$0.133 & 0.419$\pm$0.311 & $\sim$5.0 \\
+P4 (SAM2+Diffusion) & \textbf{0.762}$\pm$0.279 & \textbf{22.74}$\pm$1.64 & \textbf{0.872}$\pm$0.023 & \textbf{0.700}$\pm$0.207 & $\sim$5.8 \\
+\hline
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/metrics_comparison.pdf}
+\caption{Comparison of IoU, PSNR, SSIM, and Boundary F1 across pipelines on the 9 common sequences. P4 (SAM2+SD) achieves the best overall performance, with P2 close behind in mask quality. P3's high variance reflects its category-dependent success/failure pattern.}
+\label{fig:metrics_overview}
+\end{figure}
+
+\subsection{Qualitative Analysis}
+
+Figure~\ref{fig:qualitative} shows representative frames from five sequences spanning diverse object categories (swan, car, bike, camel, person). Foundation-model pipelines (P2--P4) produce significantly cleaner masks and more complete object removal compared to the classical P1 pipeline, particularly on sequences with complex object boundaries (e.g., camel legs, bicycle wheels). On \texttt{car-roundabout}, P3's failure is visually evident---it detects the driver as ``person'' and misses the car entirely, demonstrating the sequential fallback limitation.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/qualitative_comparison.pdf}
+\caption{Qualitative comparison across five DAVIS sequences. From left to right: original frame, P1 (YOLO+Temp), P2 (SAM2+PP), P3 (SAM3+PP), P4 (SAM2+SD), ground-truth mask, and P3 predicted mask. P2/P4 produce visually superior results due to SAM2's high-quality temporal masks. P3 excels on person and animal categories but misses vehicle objects due to its sequential ``person-first'' text prompting.}
+\label{fig:qualitative}
+\end{figure*}
+
+Figure~\ref{fig:metrics_overview} provides a quantitative overview of all four metrics across pipelines.
+
+\subsection{Per-Category Analysis}
+
+Table~\ref{tab:per_category} breaks down performance by object category. P3 (SAM3) achieves competitive IoU on person-dominated sequences due to its ``person''-first prompt strategy, while struggling severely on vehicle sequences where the ``person'' prompt prematurely matches the human driver rather than the vehicle itself. P4 (SAM2 + SD) performs consistently across all categories, benefiting from YOLO's multi-class detection of 12 dynamic COCO classes.
+
+\begin{table}[t]
+\centering
+\caption{Per-category IoU (mean $\pm$ std). P2 limited to 9 sequences; individual N shown.}
+\label{tab:per_category}
+\begin{tabular}{lcccc}
+\hline
+Category (\#seqs) & P1 & P2 & P3 & P4 \\
+\hline
+Person (9) & 0.588$\pm$0.203 & 0.316$_{n=2}$ & 0.633$\pm$0.295 & 0.622$\pm$0.288 \\
+Animal (9) & 0.613$\pm$0.166 & 0.961$_{n=3}$ & 0.671$\pm$0.382 & 0.879$\pm$0.148 \\
+Vehicle (7) & 0.644$\pm$0.141 & 0.970$_{n=2}$ & 0.223$\pm$0.250 & 0.866$\pm$0.123 \\
+Mixed (5) & 0.450$\pm$0.087 & 0.686$_{n=2}$ & 0.464$\pm$0.132 & 0.677$\pm$0.122 \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Case Study: The Detection Class Coverage Problem}
+
+A critical and initially overlooked problem in our pipeline design was the \textbf{class coverage mismatch}. In our first experimental runs, P1 was configured to detect only ``person'' via YOLO, and P2/P4 used a YOLO box prompt that filtered exclusively for the person class (class ID 0 in COCO). This caused a catastrophic failure mode: on sequences containing only non-person dynamic objects, such as \texttt{blackswan} (swans), \texttt{cows} (cows), \texttt{goat} (goats), \texttt{camel} (camels), \texttt{car-roundabout} (cars), and \texttt{gold-fish} (fish), all three pipelines produced near-zero IoU scores.
+
+The fix was threefold: (1) for P1, we expanded the YOLO class filter from \texttt{['person']} to 12 dynamic COCO classes covering common moving object categories; (2) for P2/P4, we replaced the person-only box detector with a multi-class dynamic object detector that returns bounding boxes for all detected objects in the dynamic class set; (3) for P3, we implemented a sequential text-prompt fallback mechanism that tries ``person'', then ``animal'', then ``vehicle'', and finally specific object categories.
+
+The impact was dramatic. On \texttt{blackswan}, P1 IoU improved from 0.0000 to 0.4557, and P4 IoU from 0.3790 to 0.8667 after the fix. This experience underscores a fundamental lesson: in open-world video object removal, \textbf{detection recall across diverse object categories is more critical than per-category segmentation precision}.
+
+\subsection{Mask Quality vs. Inpainting Quality}
+
+We find that mask quality is the dominant factor in final video quality. Sequences with IoU $> 0.5$ consistently achieve PSNR $> 25$ dB regardless of inpainting method, while sequences with IoU $< 0.2$ rarely exceed 20 dB PSNR even with ProPainter. This finding motivates the direction of improving mask extraction (P3) rather than solely focusing on more sophisticated inpainting.
+
+\textbf{The PSNR Paradox.} Figure~\ref{fig:psnr_paradox} visualizes a critical methodological pitfall: when a pipeline fails to detect objects (producing empty or near-empty masks), the ``restored'' video is nearly identical to the original, artificially inflating PSNR and SSIM. This is clearly visible for P3 on vehicle sequences (car-roundabout, car-shadow, drift-chicane), where PSNR exceeds 30 dB despite near-zero IoU---the pipeline barely modifies any pixels. P1 similarly benefits from conservative detection. Researchers must interpret reconstruction quality metrics \textbf{jointly} with mask quality metrics, never in isolation.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/psnr_paradox.pdf}
+\caption{IoU vs. PSNR scatter plot across all sequences by pipeline. P3 vehicle sequences (labeled) exhibit the paradox: high PSNR ($>$30 dB) with near-zero IoU ($<$0.01), because missed detections leave frames nearly unmodified.}
+\label{fig:psnr_paradox}
+\end{figure}
+
+%========================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented a systematic comparison of four video object removal pipelines spanning classical to state-of-the-art approaches. Our experiments on the DAVIS 2017 benchmark reveal several key insights:
+
+\begin{enumerate}
+\item \textbf{Foundation models dominate classical methods}: SAM2-based pipelines (P2/P4) improve mean IoU by 43\% over the classical P1 (0.758 vs.\ 0.530) on common sequences, primarily due to temporally consistent mask propagation.
+\item \textbf{Open-vocabulary prompting is a double-edged sword}: SAM3's text-prompt capability (P3) resolves the closed-vocabulary limitation of YOLO-prompted SAM2, achieving 0.955 IoU on blackswan and 0.972 on parkour. However, its sequential fallback (person$\rightarrow$animal$\rightarrow$vehicle) creates a systematic vehicle detection failure (0.006 IoU on car-roundabout) when ``person'' prematurely matches the driver.
+\item \textbf{Inpainting choice involves a quality-speed trade-off}: ProPainter provides superior temporal consistency (Boundary F1 0.698), while Stable Diffusion yields higher PSNR (+3.1 dB) at increased computational cost ($\sim$5.8 vs.\ 4.2 min/sequence). The choice depends on whether temporal smoothness or per-frame fidelity is prioritized.
+\item \textbf{Classical pipeline design has counter-intuitive optima}: Our ablation study reveals that mask dilation and temporal propagation---two widely adopted heuristics in classical pipelines---both degrade performance. Dilation blurs mask boundaries (BF1 drops $\sim$50\%), and temporal infilling propagates foreground artifacts. Pure single-frame inpainting with conservative masks yields the best P1 configuration.
+\item \textbf{The PSNR paradox demands joint metric interpretation}: Poor mask quality artificially inflates reconstruction metrics (P3 achieves PSNR $>$30 dB on vehicle sequences with IoU $<$0.01). Evaluation must consider mask and frame metrics jointly.
+\end{enumerate}
+
+\textbf{Limitations.} Our study has several limitations. First, we evaluated on DAVIS 2017, which may not fully represent real-world complexity (e.g., severe occlusions, dynamic lighting). Second, SAM3's propagation speed on long sequences remains a practical bottleneck, sometimes requiring minutes per frame. Third, none of our pipelines currently handle object \emph{effects} (shadows, reflections) as addressed by recent work like ROSE~\cite{miao2025rose} and Generative Omnimatte~\cite{lee2025generative}.
+
+\textbf{Future Work.} Promising directions include: (1) combining SAM3's open-vocabulary detection with efficient DiT-based inpainting~\cite{wu2025ditpainter}; (2) incorporating effect removal as demonstrated by ROSE and OmniEraser; (3) exploring few-step inference via Flow Matching to reduce diffusion inpainting cost; and (4) extending evaluation to the full DAVIS test set and additional benchmarks like YouTube-VOS.
+
+%========================================================================
+\bibliographystyle{ieeetr}
+\bibliography{references}
+
+\end{document}

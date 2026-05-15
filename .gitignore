@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Model weights (download separately — see README)
+*.pt
+*.pth
+*.safetensors
+sam3_weights/
+
+# Datasets (download from DAVIS/YouTube)
+DAVIS-2017-trainval-480p/
+
+# External dependencies (clone separately — see README)
+ProPainter/
+classmate_code/
+
+# Experiment outputs
+output/
+out/
+outputs/
+exp_outputs/
+pipeline4_outputs/
+val20_outputs/
+wild_output/
+pred_masks_*/
+results/
+
+# LaTeX build artifacts
+report/*.aux
+report/*.log
+report/*.blg
+report/*.bbl
+report/*.out
+report/*.toc
+
+# Archives
+*.zip
+*.tar
+*.tar.gz
+
+# OS
+.DS_Store
+Thumbs.db

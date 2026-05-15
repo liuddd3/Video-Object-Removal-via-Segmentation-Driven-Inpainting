@@ -1,0 +1,49 @@
+% cvpr.sty - CVPR style file
+\ProvidesPackage{cvpr}
+
+% Identify the paper mode
+\def\cvprPaperID{*****}
+\def\confName{CVPR}
+\def\confYear{2026}
+
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+
+% Page layout
+\setlength{\paperheight}{11in}
+\setlength{\paperwidth}{8.5in}
+\setlength{\oddsidemargin}{-0.3125in}
+\setlength{\evensidemargin}{-0.3125in}
+\setlength{\topmargin}{-0.4375in}
+\setlength{\headheight}{0in}
+\setlength{\headsep}{0in}
+\setlength{\textheight}{9.25in}
+\setlength{\textwidth}{7in}
+\setlength{\columnsep}{0.33in}
+\setlength{\footskip}{0.75in}
+\setlength{\floatsep}{0.5cm plus 0.2cm minus 0.1cm}
+\setlength{\textfloatsep}{0.5cm plus 0.2cm minus 0.1cm}
+\setlength{\intextsep}{0.5cm plus 0.2cm minus 0.1cm}
+\setlength{\dblfloatsep}{0.5cm plus 0.2cm minus 0.1cm}
+\setlength{\dbltextfloatsep}{0.5cm plus 0.2cm minus 0.1cm}
+
+\def\@maketitle{%
+  \newpage
+  \null
+  \vskip 2em%
+  \begin{center}%
+  \let \footnote \thanks
+    {\Large\bf \@title \par}%
+    \vskip 1.5em%
+    {\large \lineskip .5em%
+      \begin{tabular}[t]{c}%
+        \@author
+      \end{tabular}\par}%
+    \vskip 1em%
+    {\normalsize \@date}%
+  \end{center}%
+  \par
+  \vskip 1.5em}
+
+\renewcommand{\thefootnote}{\fnsymbol{footnote}}
